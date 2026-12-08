@@ -62,7 +62,45 @@ try {
   const after = await (await get("/shifts/day")).json();
   assert.deepEqual(after.complete,good.complete);
   assert.ok(after.quarantined.some((r:{digest:string})=>r.digest===broken.body.manifest.digest));
+
+  // 交班领取：双份齐套前只供内部查看，齐套后固定原件并开出可复核收据
+  const before = await (await get("/handovers/day/packages")).json();
+  const waiting = before.packages.find((p:{component:string})=>p.component==="A17");
+  assert.equal(waiting.status,"ready");
+  assert.deepEqual(waiting.candidate.sources,["desk","field"]);
+  const incomplete = before.packages.find((p:{component:string})=>p.component!=="A17");
+  assert.equal(incomplete.status,"collecting");
+  const claimResponse = await fetch("http://127.0.0.1:"+port+"/handovers/day/packages/A17/claims",{
+    method:"POST",headers:{"X-Request-Key":"ACCEPT-CLAIM-1"},
+  });
+  assert.equal(claimResponse.status,201);
+  const claimed = await claimResponse.json();
+  assert.equal(claimed.replay,false);
+  const claimId = claimed.receipt.claimId;
+  const claimRetry = await fetch("http://127.0.0.1:"+port+"/handovers/day/packages/A17/claims",{
+    method:"POST",headers:{"X-Request-Key":"ACCEPT-CLAIM-1"},
+  });
+  assert.equal(claimRetry.status,201);
+  assert.equal((await claimRetry.json()).replay,true);
+  const conflict = await fetch("http://127.0.0.1:"+port+"/handovers/day/packages/A17/claims",{
+    method:"POST",headers:{"X-Request-Key":"ACCEPT-CLAIM-2"},
+  });
+  assert.equal(conflict.status,409);
+  const pinned = claimed.receipt.claim.pins;
+  const pinnedRaw = await get("/imports/"+pinned.lift.source+"/"+pinned.lift.digest+
+    "/raw/"+pinned.lift.index+"?start="+pinned.lift.span.start+"&end="+pinned.lift.span.end);
+  assert.equal(pinnedRaw.status,200);
+  const withdrawResponse = await fetch("http://127.0.0.1:"+port+"/handovers/day/packages/A17/withdrawal",{
+    method:"POST",headers:{"X-Request-Key":"ACCEPT-WITHDRAW-1"},
+  });
+  assert.equal(withdrawResponse.status,200);
+  const receipts = await (await get("/handovers/day/receipts?limit=20")).json();
+  assert.equal(receipts.intact,true);
+  assert.deepEqual(receipts.entries.map((e:{kind:string})=>e.kind),["claim","withdraw"]);
+  const claimView = await (await get("/handovers/day/claims/"+claimId)).json();
+  assert.equal(claimView.claim.status,"withdrawn");
   console.log("交班结果、独立收件、出处回读、分块一致性和损坏件隔离已通过");
+  console.log("双份齐备判定、领取固定原件、撤回补发与幂等收据已通过");
 } finally {
   service.close();
   await once(service,"close");

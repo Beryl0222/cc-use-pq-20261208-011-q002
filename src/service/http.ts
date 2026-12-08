@@ -9,6 +9,7 @@ import { deskReport } from "../shift/desk.js";
 import { describeDocument, summarizeEntries } from "../ledger/audit.js";
 import { verifyArchive } from "../ledger/verify.js";
 import type { Span } from "../tabular/csv.js";
+import { HandoverService } from "../handover/service.js";
 
 function send(response: ServerResponse, status: number, data: unknown): void {
   const body = JSON.stringify(data) + "\n";
@@ -55,6 +56,81 @@ function method(request: IncomingMessage, response: ServerResponse, expected: st
   throw new RequestError(405, "method", "请求方法不适用于此入口");
 }
 
+function requestKeyHeader(request: IncomingMessage): string {
+  const raw = request.headers["x-request-key"];
+  const value = Array.isArray(raw) ? raw.join(",") : raw;
+  if (!value || !isId(value)) {
+    throw new RequestError(400, "request_key", "变更请求需带有效的 X-Request-Key 编号");
+  }
+  return value;
+}
+
+async function handoverRoute(
+  ledger: Ledger,
+  request: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  parts: string[],
+): Promise<boolean> {
+  const service = new HandoverService(ledger, ledger.handover);
+  // parts: ["handovers", shift, "packages", ...rest]
+  const shiftId = parts[1]!;
+  const collection = parts[2];
+  const rest = parts.slice(3);
+  if (collection !== "packages" && collection !== "receipts" && collection !== "claims") return false;
+
+  if (collection === "receipts") {
+    if (rest.length !== 0) throw new RequestError(404, "route", "入口不存在");
+    method(request, response, "GET");
+    queryKeys(url, ["after", "limit"]);
+    const after = safeInteger(url.searchParams.get("after") ?? "0", 0, Number.MAX_SAFE_INTEGER);
+    const limit = safeInteger(url.searchParams.get("limit") ?? "20", 1, 100);
+    send(response, 200, await service.journal(after, limit));
+    return true;
+  }
+
+  if (collection === "claims") {
+    if (rest.length !== 1 || !isId(rest[0]!)) throw new RequestError(404, "route", "入口不存在");
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await service.claimById(rest[0]!));
+    return true;
+  }
+
+  if (rest.length === 0) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await service.list(shiftId));
+    return true;
+  }
+
+  const [component, action] = rest;
+  if (action === undefined) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await service.package(shiftId, component!));
+    return true;
+  }
+  if (request.method !== "POST") {
+    response.setHeader("Allow", "GET, POST");
+    throw new RequestError(405, "method", "请求方法不适用于此入口");
+  }
+  queryKeys(url, []);
+  const key = requestKeyHeader(request);
+  request.resume();
+  if (action === "claims") {
+    const result = await service.claim(shiftId, component!, key);
+    send(response, result.status, { replay: result.replay, receipt: service.receipt(result.entry) });
+    return true;
+  }
+  if (action === "withdrawal") {
+    const result = await service.withdraw(shiftId, component!, key);
+    send(response, result.status, { replay: result.replay, receipt: service.receipt(result.entry) });
+    return true;
+  }
+  throw new RequestError(404, "route", "入口不存在");
+}
+
 async function route(
   ledger: Ledger,
   request: IncomingMessage,
@@ -72,6 +148,12 @@ async function route(
     queryKeys(url, []);
     send(response, 200, { ready: true });
     return;
+  }
+
+  if (resource === "handovers") {
+    if (parts.length < 2 || !isId(parts[1]!)) throw new RequestError(404, "route", "入口不存在");
+    if (await handoverRoute(ledger, request, response, url, parts)) return;
+    throw new RequestError(404, "route", "入口不存在");
   }
 
   if (!isId(id)) throw new RequestError(404, "route", "入口不存在");
